@@ -26,6 +26,20 @@
          border-color: #34406b; vertical-align: baseline; }
   #dot { width: 9px; height: 9px; border-radius: 50%; background: #d15b5b; }
   #dot.on { background: #4caf72; }
+  /* Notes left, live transcript right. min-height/min-width:0 everywhere so a
+     long line scrolls its own pane instead of stretching the row. */
+  #panes { flex: 1; display: flex; min-height: 0; }
+  #notes-pane { flex: 1.1; display: flex; flex-direction: column;
+                min-width: 0; border-right: 1px solid #23262e; }
+  #transcript-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .tabs { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid #23262e; }
+  .tab.on { background: #232733; color: #e7e9ee; }
+  .btn[disabled] { opacity: .45; cursor: default; }
+  #notes { flex: 1; min-height: 0; resize: none; border: 0; outline: none;
+           padding: 16px 20px; font: inherit; color: #e7e9ee; background: transparent; }
+  #notes::placeholder { color: #6b7080; font-style: italic; }
+  #enhanced { flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 16px 20px;
+              font: inherit; color: #e7e9ee; white-space: pre-wrap; }
   main { flex: 1; overflow-y: auto; padding: 20px; }
   .line { margin: 0 0 10px; }
   .final { color: #e7e9ee; }
@@ -52,10 +66,22 @@
   </header>
   <div id="meeting-hint" class="banner"></div>
   <div id="meeting-warning" class="banner"></div>
-  <main id="log">
-    <p class="empty" id="hint">Finalized lines appear here; live text below.</p>
-  </main>
-  <p class="line partial" id="partial"></p>
+  <div id="panes">
+    <section id="notes-pane">
+      <div class="tabs">
+        <button id="tab-mine" class="btn tab on">My notes</button>
+        <button id="tab-enhanced" class="btn tab" disabled>Enhanced</button>
+      </div>
+      <textarea id="notes" placeholder="Type notes while the meeting runs — they steer what the enhanced notes cover."></textarea>
+      <pre id="enhanced" hidden></pre>
+    </section>
+    <section id="transcript-pane">
+      <main id="log">
+        <p class="empty" id="hint">Finalized lines appear here; live text below.</p>
+      </main>
+      <p class="line partial" id="partial"></p>
+    </section>
+  </div>
   <footer id="footer">Transcripts stream over Tauri IPC (<code>transcript</code> event).</footer>
 
   <script>
@@ -137,8 +163,59 @@
       labeled = null;
       log.innerHTML = '';
       partialEl.innerHTML = '';
+      notesEl.value = '';
+      enhancedEl.textContent = '';
+      tabEnhanced.disabled = true;
+      showTab('mine');
+      pushNotes();
       document.getElementById('meeting-warning').classList.remove('show');
       footer.textContent = 'Cleared.';
+    }
+
+    // --- notes pane -------------------------------------------------------
+    // Rust owns the notes text (Stop fires from the tray menu, with nothing on
+    // that path able to wait for a round trip to this window), so every edit is
+    // pushed over — debounced, because a keystroke per IPC call is silly.
+    const notesEl = document.getElementById('notes');
+    const enhancedEl = document.getElementById('enhanced');
+    const tabMine = document.getElementById('tab-mine');
+    const tabEnhanced = document.getElementById('tab-enhanced');
+    let notesTimer = null;
+
+    function pushNotes() {
+      window.__TAURI__.core.invoke('set_notes', { text: notesEl.value }).catch(() => {});
+    }
+
+    notesEl.addEventListener('input', () => {
+      clearTimeout(notesTimer);
+      notesTimer = setTimeout(pushNotes, 400);
+    });
+
+    function showTab(which) {
+      const enhanced = which === 'enhanced';
+      notesEl.hidden = enhanced;
+      enhancedEl.hidden = !enhanced;
+      tabMine.classList.toggle('on', !enhanced);
+      tabEnhanced.classList.toggle('on', enhanced);
+    }
+    tabMine.addEventListener('click', () => showTab('mine'));
+    tabEnhanced.addEventListener('click', () => { if (!tabEnhanced.disabled) showTab('enhanced'); });
+
+    // The document is written by Rust either way; `markdown` is null when the
+    // notes model was unavailable, and the saved file then holds the raw notes
+    // and transcript unchanged.
+    function onNotesResult(r) {
+      r = r || {};
+      if (r.markdown) {
+        enhancedEl.textContent = r.markdown;
+        tabEnhanced.disabled = false;
+        showTab('enhanced');
+        footer.textContent = r.path ? 'Notes saved: ' + r.path : 'Notes generated (save failed).';
+      } else {
+        footer.textContent = r.path
+          ? 'Notes model unavailable — saved raw notes + transcript: ' + r.path
+          : 'Notes model unavailable and saving failed.';
+      }
     }
 
     document.getElementById('save').addEventListener('click', saveTranscript);
@@ -175,6 +252,11 @@
       await listen('transcript', (e) => onEvent(e.payload));
       await listen('status', (e) => onStatus(e.payload));
       await listen('meeting_result', (e) => { labeled = e.payload || []; renderMeeting(); });
+      await listen('notes_result', (e) => onNotesResult(e.payload));
+      await listen('command_result', (e) => {
+        const r = e.payload || {};
+        footer.textContent = (r.ok ? '\u2192 ' : 'command failed: ') + (r.summary || '');
+      });
 
       // Detection is a suggestion, never an action: the banner tells you a call
       // is running and the tray item is what starts the transcript.

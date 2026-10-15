@@ -193,3 +193,55 @@ same idiom `matalu::audio`'s capture callback already used. Justification is not
 this bug but that the margin above is hardware- and model-dependent and nothing
 else would report it shrinking. Re-measure if the ASR model, bit width, or
 streaming context changes.
+
+## Command agent: which local model writes AppleScript
+
+`training/eval_commands.py`, 15 spoken instructions, greedy, `max_tokens=400`.
+Columns: **compiles** (`osacompile` accepts it — the floor, since a script that
+does not compile does nothing), **vets** (passes `agent.rs::vet_script`'s
+structural checks), **targets** (mentions the app or URL the instruction
+implies — a crude semantic proxy that catches "wrote Safari when asked for
+Chrome").
+
+| model | compiles | vets | targets |
+|---|---|---|---|
+| Qwen3-8B-4bit | 10/15 | 14/15 | 14/15 |
+| **Qwen2.5-Coder-7B-Instruct-4bit** | 10/15 | **15/15** | **15/15** |
+| Qwen2.5-Coder-7B-Instruct-4bit, after the prompt fix below | **11/15** | 14/15 | 14/15 |
+
+Shipped: **Qwen2.5-Coder-7B-Instruct-4bit**. It ties on the floor metric, wins
+the other two, is smaller (4.2 vs 4.5 GB), and — unlike `Qwen3-8B`, which is a
+*reasoning* model — does not spend the token budget narrating before it answers.
+On n=15 a ±1 difference is noise; the size and the absence of thinking are what
+decide it.
+
+**Two harness bugs scored good models at zero before any of the above was
+true, and both are worth remembering because each looked exactly like model
+incompetence.**
+
+- Qwen2.5-Coder ends every response with a literal `<|im_end|>`: its EOS id is
+  not in the tokenizer's stop set, so the marker decodes as text. Every script
+  was correct and **0/15 compiled**. The tell was `vets 15/15, targets 15/15`
+  alongside `compiles 0/15` — the scripts were reaching the right apps and only
+  the tail was garbage. A model that is wrong is wrong in the *middle*.
+- `Qwen3-8B` (not the `-2507-Instruct` variant) emits a `<think>` block first.
+  It scored 0/15 compiling and 9/15 vetting — the six vet failures were
+  fixtures where reasoning ate the whole 400-token budget and the script never
+  arrived. `enable_thinking=False` on the chat template fixes it; `unwrap`
+  strips `</think>` as the backstop for templates without that variable.
+
+The eval now calls `agent.chat_prompt` instead of building its own prompt, so
+the harness cannot drift from the sidecar again — the same rule that keeps
+`training/build_dataset.py` importing the cleanup prompt rather than copying it.
+That drift is precisely what let both bugs hide.
+
+**Prompt fix (kept):** both models failed the *compose* verbs — the ones voice
+control is actually for. Qwen2.5-Coder invented a `tell composer ... end
+composer` block for Mail, and drove Notes with `key code` keystrokes and
+invented shortcuts, in a script that looped. Neither reached for
+`make new <thing> with properties {...}`, which is the idiom that covers Notes,
+Reminders, Calendar and Mail alike. Adding two worked examples of it, plus an
+explicit rule against `keystroke`/`key code` (focus-dependent and fails
+silently), fixed both: "send an email…" and "make a new note…" went from failing
+to fully passing. Two unrelated fixtures regressed by one each, which on this
+sample size is noise against a specific diagnosed failure being repaired.

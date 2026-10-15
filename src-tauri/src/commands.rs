@@ -95,6 +95,16 @@ pub fn save_transcript(app: AppHandle, text: String) -> Result<String, String> {
     Ok(p)
 }
 
+/// Store what the user has typed in the meeting notes pane.
+///
+/// Pushed from the frontend on every (debounced) edit rather than read on stop:
+/// `stop_meeting` runs on the Rust side from the tray menu, with no way to wait
+/// for a round trip to the window.
+#[tauri::command]
+pub fn set_notes(session: State<Arc<Session>>, text: String) {
+    session.set_notes(text);
+}
+
 /// Reveal the predefined settings window.
 pub fn show_settings(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("settings") {

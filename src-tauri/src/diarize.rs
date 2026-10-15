@@ -60,7 +60,10 @@ pub fn align(lines: &[Line], segments: &[Segment]) -> Vec<LabeledLine> {
 
 /// Run diarization on `wav`, align to `lines`, emit `meeting_result`, and delete
 /// the temp WAV. Intended to run on a background thread (loads models, seconds).
-pub fn run(app: AppHandle, wav: PathBuf, lines: Vec<Line>) {
+///
+/// Returns the labeled lines so the caller can chain note generation onto them
+/// ([`crate::notes::run`]) without re-deriving the alignment.
+pub fn run(app: AppHandle, wav: PathBuf, lines: Vec<Line>) -> Vec<LabeledLine> {
     let labeled = match diarize_wav(&wav) {
         Ok(segments) => {
             tracing::info!(segments = segments.len(), "diarization complete");
@@ -78,6 +81,7 @@ pub fn run(app: AppHandle, wav: PathBuf, lines: Vec<Line>) {
         tracing::warn!(error = %e, "failed to emit meeting_result");
     }
     let _ = std::fs::remove_file(&wav);
+    labeled
 }
 
 fn diarize_wav(wav: &Path) -> anyhow::Result<Vec<Segment>> {

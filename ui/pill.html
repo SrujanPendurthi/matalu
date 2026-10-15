@@ -58,6 +58,13 @@
     direction: rtl; text-align: left; /* keep the newest (tail) text visible */
   }
   .text.muted { color: #8b90a0; font-style: italic; }
+  /* A spoken command: the key is already released and an app launch or an
+     agent round trip is still running, so this is the only sign of life. */
+  .pill.command .dot { background: #9db4ff; animation: spin-fade 0.9s ease-in-out infinite; }
+  .pill.done .dot { background: #4caf72; animation: none; }
+  .pill.failed .dot { background: #d15b5b; animation: none; }
+  /* Outcomes read left-to-right; live transcript keeps its tail-first trick. */
+  .text.result { direction: ltr; }
 </style>
 </head>
 <body>
@@ -81,6 +88,12 @@
     }
 
     function onEvent(m) {
+      // Once this window is a command, the transcript stops owning the pill.
+      // `pipeline::forward` runs the session *then* emits `transcript`, so the
+      // trailing final arrives after the status flip and would otherwise
+      // overwrite "Working…" with the command the user just spoke.
+      if (pill.classList.contains('command') || pill.classList.contains('done')
+          || pill.classList.contains('failed')) return;
       // partial + final both update the live line; the window is only visible
       // during a dictation window, so we just mirror the latest text.
       setText(m.text);
@@ -90,22 +103,39 @@
       }
     }
 
+    function onCommandResult(r) {
+      r = r || {};
+      pill.classList.remove('listening', 'cleaning', 'command');
+      pill.classList.add(r.ok ? 'done' : 'failed');
+      textEl.textContent = (r.ok ? '\u2192 ' : '') + (r.summary || '');
+      textEl.classList.remove('muted');
+      textEl.classList.add('result');
+      // Rust hides the window after its dwell; nothing to schedule here.
+    }
+
     function onStatus(s) {
       s = s || {};
-      if (s.listening) {
+      textEl.classList.remove('result');
+      pill.classList.remove('done', 'failed');
+      if (s.state === 'command') {
+        pill.classList.remove('listening', 'cleaning');
+        pill.classList.add('command');
+        textEl.textContent = 'Working\u2026';
+        textEl.classList.add('muted');
+      } else if (s.listening) {
         pill.classList.add('listening');
-        pill.classList.remove('cleaning');
+        pill.classList.remove('cleaning', 'command');
         setText('');
       } else if (s.state === 'cleaning') {
         // Buffered dictation is being cleaned; the paste lands when this ends.
-        pill.classList.remove('listening');
+        pill.classList.remove('listening', 'command');
         pill.classList.add('cleaning');
         setText('');
         textEl.textContent = 'Cleaning…';
         textEl.classList.add('muted');
       } else {
         // draining / idle: stop pulsing but leave the last words a moment
-        pill.classList.remove('listening', 'cleaning');
+        pill.classList.remove('listening', 'cleaning', 'command');
       }
     }
 
@@ -114,6 +144,7 @@
       const { listen } = window.__TAURI__.event;
       await listen('transcript', (e) => onEvent(e.payload));
       await listen('status', (e) => onStatus(e.payload));
+      await listen('command_result', (e) => onCommandResult(e.payload));
     }
     start();
   </script>

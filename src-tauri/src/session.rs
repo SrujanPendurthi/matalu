@@ -38,6 +38,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::cleaner::Cleaner;
 use crate::diarize::{self, Line};
 use crate::injector::InjectorHandle;
+use crate::notes;
 use crate::pipeline::{gate, MeetingRecorder};
 use matalu::audio;
 
@@ -109,6 +110,11 @@ pub struct Session {
     meeting_device: Mutex<Option<String>>,
     /// Committed meeting lines with timing, accumulated while `meeting`.
     meeting_lines: Mutex<Vec<Line>>,
+    /// What the user is typing in the notes pane during a meeting, pushed here
+    /// (debounced) by the frontend. Rust holds it because `stop_meeting` fires
+    /// from the tray — asking the frontend for it at that point would mean a
+    /// round trip the stop path has no way to wait for.
+    notes: Mutex<String>,
     /// Read by the audio gate thread; one of [`gate::NONE`]/[`gate::SILENCE`]/
     /// [`gate::REAL`]. Drives what the sidecar hears per dictation phase.
     gate: Arc<AtomicU8>,
@@ -120,8 +126,13 @@ pub struct Session {
     /// User setting. Off restores the live-partial behavior even with a cleaner.
     cleanup: AtomicBool,
     /// Committed utterances for the current dictation, joined and cleaned as one
-    /// unit on release. Only used while cleanup is active.
+    /// unit on release. Also used, regardless of the cleanup setting, once the
+    /// current utterance is known to be a command.
     utterance_buf: Mutex<Vec<String>>,
+    /// This dictation opened with the wake phrase, so it is an instruction and
+    /// not text. Set as soon as a partial matches, which is what keeps the
+    /// command from reaching the target app.
+    command: AtomicBool,
     app: AppHandle,
     /// Last uncommitted partial text (for the drain watchdog fallback).
     last_partial: Mutex<Option<String>>,
@@ -157,11 +168,13 @@ impl Session {
             base_device,
             meeting_device: Mutex::new(meeting_device.filter(|s| !s.is_empty())),
             meeting_lines: Mutex::new(Vec::new()),
+            notes: Mutex::new(String::new()),
             gate,
             injector,
             cleaner,
             cleanup: AtomicBool::new(cleanup),
             utterance_buf: Mutex::new(Vec::new()),
+            command: AtomicBool::new(false),
             app,
             last_partial: Mutex::new(None),
             drain_gen: AtomicU64::new(0),
@@ -208,6 +221,12 @@ impl Session {
 
     // --- meeting transcript mode ---------------------------------------------
 
+    /// Replace the notes buffer. Called (debounced) from the notes pane; the
+    /// frontend is the source of truth while a meeting runs.
+    pub fn set_notes(&self, text: String) {
+        *self.notes.lock().unwrap() = text;
+    }
+
     pub fn is_meeting(&self) -> bool {
         self.meeting.load(Ordering::Relaxed)
     }
@@ -242,6 +261,7 @@ impl Session {
         self.meeting.store(true, Ordering::Relaxed);
         *self.state.lock().unwrap() = State::Listening;
         self.meeting_lines.lock().unwrap().clear();
+        self.notes.lock().unwrap().clear();
         self.use_meeting_device();
         // Record the meeting audio for post-hoc diarization (best-effort — if
         // recording can't start, the meeting still transcribes, just unlabeled).
@@ -276,10 +296,17 @@ impl Session {
 
         let wav = self.recorder.stop();
         let lines = std::mem::take(&mut *self.meeting_lines.lock().unwrap());
+        let notes = std::mem::take(&mut *self.notes.lock().unwrap());
         match wav {
             Some(wav) if !lines.is_empty() => {
                 let app = self.app.clone();
-                std::thread::spawn(move || diarize::run(app, wav, lines));
+                // Diarize first, then write the notes from the labeled lines:
+                // "Ana pushed back on pricing" needs the speaker tags, and both
+                // stages are slow model loads that must stay off this thread.
+                std::thread::spawn(move || {
+                    let labeled = diarize::run(app.clone(), wav, lines);
+                    notes::run(app, notes, labeled);
+                });
             }
             _ => tracing::info!("no meeting audio/lines to diarize"),
         }
@@ -366,6 +393,7 @@ impl Session {
         self.drain_gen.fetch_add(1, Ordering::Relaxed); // cancel any pending drain
         *self.last_partial.lock().unwrap() = None;
         self.utterance_buf.lock().unwrap().clear();
+        self.command.store(false, Ordering::Relaxed);
         if let Some(i) = &self.injector {
             i.reset();
         }
@@ -413,7 +441,7 @@ impl Session {
             // record of what was said. Route it through the same exit as the
             // normal path so buffered text still gets cleaned and pasted.
             let salvaged = me.last_partial.lock().unwrap().take();
-            match (me.cleanup_on(), salvaged) {
+            match (me.buffering(), salvaged) {
                 (true, Some(text)) => me.utterance_buf.lock().unwrap().push(text),
                 (false, Some(text)) => {
                     if let Some(i) = &me.injector {
@@ -439,6 +467,26 @@ impl Session {
     ///
     /// Runs the clean off-thread — it blocks on the model for a few hundred ms.
     fn finish_dictation(self: &Arc<Self>) {
+        if self.commanding() {
+            self.command.store(false, Ordering::Relaxed);
+            // The pill stays up: an app launch or an agent round trip happens
+            // after the key is released, and `command::run` hides it once the
+            // outcome has been on screen long enough to read.
+            let _ = self
+                .app
+                .emit(STATUS_EVENT, serde_json::json!({ "listening": false, "state": "command" }));
+            // Strip the wake phrase again here rather than caching the remainder
+            // from the partial: the partial that tripped the flag was a prefix of
+            // the utterance, and the words after it were still being spoken.
+            let raw = self.take_buffer();
+            let instruction = crate::wake::strip_wake(&raw).unwrap_or(raw);
+            let app = self.app.clone();
+            let injector = self.injector.clone();
+            // Off-thread: an app launch, an osascript round trip, or an agent
+            // model load must not block the transcript stream.
+            std::thread::spawn(move || crate::command::run(&app, injector, instruction));
+            return;
+        }
         let Some(cleaner) = self.cleaner.clone().filter(|_| self.cleanup_on()) else {
             self.set_pill(false);
             return;
@@ -463,6 +511,41 @@ impl Session {
         }
         tracing::info!(chars = raw.chars().count(), "session: flushing long dictation");
         self.spawn_clean_and_paste(cleaner, raw, false);
+    }
+
+    /// Trip the command flag if `text` opens with the wake phrase.
+    ///
+    /// With cleanup on nothing has been typed yet. With cleanup off, partials
+    /// have been landing live, so the wake phrase is already in the user's
+    /// document — `injector.partial("")` backspaces exactly what was inserted
+    /// (`DiffState::step`), which is why no separate erase mechanism exists.
+    fn check_wake(&self, text: &str) {
+        if self.commanding() || crate::wake::strip_wake(text).is_none() {
+            return;
+        }
+        self.command.store(true, Ordering::Relaxed);
+        tracing::info!("session: command utterance");
+        if let Some(i) = &self.injector {
+            i.partial("");
+        }
+    }
+
+    /// Is the utterance in flight an instruction rather than text?
+    fn commanding(&self) -> bool {
+        self.command.load(Ordering::Relaxed)
+    }
+
+    /// Hold this utterance back from the target app until the window ends.
+    ///
+    /// True for cleanup (the whole window is pasted as one edit) and **also for
+    /// a command whatever the cleanup setting says** — the executor needs the
+    /// window as one string, and none of it may be typed. Every path that
+    /// decides between the buffer and the injector must ask this one question,
+    /// including the drain watchdog: salvaging a command's last partial straight
+    /// to `injector.commit` is how "hey Matalu open Chrome" ends up in a
+    /// document.
+    fn buffering(&self) -> bool {
+        self.cleanup_on() || self.commanding()
     }
 
     fn take_buffer(&self) -> String {
@@ -522,13 +605,17 @@ impl Session {
         if *st == State::Idle {
             return;
         }
-        let buffering = self.cleanup_on();
         match ev {
             TranscriptEvent::Partial { text, .. } => {
+                self.check_wake(text);
                 // While buffering, partials stay off the target app — the whole
                 // window is pasted once at the end. They still reach the UI and
                 // pill via the app-wide emit in `pipeline::forward`.
-                if !buffering {
+                //
+                // Every branch asks `buffering()` *after* `check_wake`, never
+                // before: the check can flip it, and a value read a line too
+                // early re-types the wake phrase the erase just removed.
+                if !self.buffering() {
                     if let Some(i) = &self.injector {
                         i.partial(text.clone());
                     }
@@ -536,6 +623,11 @@ impl Session {
                 *self.last_partial.lock().unwrap() = Some(text.clone());
             }
             TranscriptEvent::Final { text, .. } => {
+                // Also checked here, not only on partials: a very short
+                // utterance can be finalized before any partial carried the
+                // whole phrase, and that one would otherwise be typed.
+                self.check_wake(text);
+                let buffering = self.buffering();
                 if buffering {
                     self.utterance_buf.lock().unwrap().push(text.clone());
                 } else if let Some(i) = &self.injector {

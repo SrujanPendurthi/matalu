@@ -5,17 +5,21 @@
 //! fan-out, routes transcripts through a [`session::Session`] to system-wide
 //! text injection, activated by a global hotkey.
 
+mod agent;
 mod cleaner;
+mod command;
 mod commands;
 mod diarize;
 mod fnkey;
 mod hotkey;
 mod injector;
 mod meeting_detect;
+mod notes;
 mod pipeline;
 mod session;
 mod settings;
 mod tray;
+mod wake;
 
 use crate::settings::HotkeyPreset;
 
@@ -87,6 +91,7 @@ pub fn run() {
             commands::show_settings_window,
             commands::save_transcript,
             commands::list_input_devices,
+            commands::set_notes,
         ])
         .setup(|app| {
             // Menu-bar-only: no dock icon, no app window in ⌘-Tab. The UI lives

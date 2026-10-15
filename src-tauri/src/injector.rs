@@ -98,6 +98,13 @@ enum Cmd {
     Text { text: String, is_final: bool },
     /// Drop the current utterance's tracking without editing the app.
     Reset,
+    /// A raw key chord (voice command mode), e.g. ⌘T for "new tab".
+    ///
+    /// Routed through this channel rather than posted from the command thread so
+    /// it stays serialized against a paste's save/set/⌘V/restore sequence — a
+    /// chord landing in the middle of that would be delivered mid-paste and the
+    /// clipboard could be restored under it.
+    Key { keycode: u16, flags: CGEventFlags },
 }
 
 /// Cloneable handle to the injector thread.
@@ -118,6 +125,10 @@ impl InjectorHandle {
     /// Reset per-utterance tracking (session stop).
     pub fn reset(&self) {
         let _ = self.tx.send(Cmd::Reset);
+    }
+    /// Send one key chord. Used by voice commands, never by dictation.
+    pub fn key(&self, keycode: u16, flags: CGEventFlags) {
+        let _ = self.tx.send(Cmd::Key { keycode, flags });
     }
 }
 
@@ -154,6 +165,9 @@ pub fn spawn() -> anyhow::Result<InjectorHandle> {
                 }
                 match cmd {
                     Cmd::Reset => diff.reset(),
+                    // A chord is not text: it must not disturb the diff state,
+                    // because a command can fire between two dictations.
+                    Cmd::Key { keycode, flags } => post_key(keycode, flags),
                     Cmd::Text { text, is_final } => {
                         let plan = diff.step(&text, is_final);
                         if plan.is_noop() {
